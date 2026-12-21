@@ -12,3 +12,9 @@ imports/
 # Claude Code local settings (track commands/, ignore everything else)
 .claude/*
 !.claude/commands/
+
+# Python virtualenv for route-loader on Windows
+route-loader/venv/
+
+# LibreOffice lock files
+.~lock.*#

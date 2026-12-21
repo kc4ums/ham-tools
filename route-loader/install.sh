@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Route Loader installer — turns a BeagleBone (Debian 12) with a touchscreen into a
-# TM-271A route loader that starts full-screen at boot. Re-run to update.
+# TM-271A / UV-82HP route loader that starts full-screen at boot. Re-run to update.
 #
 #   sudo ./install.sh [user] [--no-desktop]
 #
@@ -50,7 +50,7 @@ install -m 755 "$SRC_DIR/route_loader.py" "$APP_DIR/route_loader.py"
 [ -x "$APP_DIR/venv/bin/python" ] || python3 -m venv "$APP_DIR/venv"
 "$APP_DIR/venv/bin/pip" install --quiet --upgrade pip wheel
 "$APP_DIR/venv/bin/pip" install --quiet --upgrade "$CHIRP_URL"
-"$APP_DIR/venv/bin/python" -c 'from chirp.drivers import kenwood_live; print("CHIRP TM-271 driver OK")'
+"$APP_DIR/venv/bin/python" -c 'from chirp.drivers import kenwood_live, uv5r; print("CHIRP TM-271 and UV-82HP drivers OK")'
 
 cat > "$APP_DIR/kiosk.sh" <<EOF
 #!/bin/sh
@@ -101,7 +101,7 @@ udevadm control --reload-rules 2>/dev/null \
 step "Boot service"
 cat > /etc/systemd/system/route-loader.service <<EOF
 [Unit]
-Description=Route Loader touchscreen (Kenwood TM-271A)
+Description=Route Loader touchscreen (Kenwood TM-271A / Baofeng UV-82HP)
 After=systemd-user-sessions.service
 Conflicts=getty@tty7.service
 
