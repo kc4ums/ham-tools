@@ -246,6 +246,17 @@ def check_route(memories, key):
     return ok, problems
 
 
+def fmt_offset(m):
+    """'-600', '+5M', '+1.6M', 'split' or '' (simplex) — kHz under 1 MHz, else MHz."""
+    if m.duplex == 'split':
+        return 'split'
+    if m.duplex not in ('+', '-') or not m.offset:
+        return ''
+    if m.offset < 1000000:
+        return '%s%d' % (m.duplex, m.offset // 1000)
+    return '%s%gM' % (m.duplex, m.offset / 1e6)
+
+
 def same_memory(a, b):
     if a.empty or b.empty:
         return False
@@ -768,11 +779,12 @@ def run_gui(args):
             d_list.insert('end', 'Could not read this file:\n%s\n' % route.error, 'bad')
         if route.skipped:
             d_list.insert('end', '! %d rows in this file could not be read\n' % route.skipped, 'bad')
+        d_list.insert('end', ' Ch Freq    Offset Name    Tone\n', 'dim')
         for m in mems:
-            off = {'+': '+', '-': '−'}.get(m.duplex, ' ')
+            off = fmt_offset(m).replace('-', '−')
             tone = ('%.1f' % m.rtone) if m.tmode == 'Tone' else ''
             d_list.insert('end', '%3d ' % m.number, 'dim')
-            d_list.insert('end', '%-8s%s %-6s ' % (chirp_common.format_freq(m.freq)[:7], off, m.name[:6]))
+            d_list.insert('end', '%-7s %-6s %-7s ' % (chirp_common.format_freq(m.freq)[:7], off, m.name[:7]))
             d_list.insert('end', '%s\n' % tone, 'dim')
         for n, msg in problems:
             d_list.insert('end', '! %s\n' % msg, 'bad')
@@ -1019,12 +1031,13 @@ def run_console(args):
         print('  %d channels, %d repeaters%s  |  %s' % (len(mems), reps, ', ' + route.band if route.band else '',
                                                        os.path.basename(route.path)))
         print(SEP)
-        print('  %s%3s  %-10s %-3s  %-6s  %-5s  %s%s' % (BOLD, 'Ch', 'Frequency', 'Off', 'Name', 'Tone', 'Comment', RESET))
+        print('  %s%3s  %-10s %-6s  %-7s  %-5s  %s%s' % (BOLD, 'Ch', 'Frequency', 'Offset', 'Name', 'Tone', 'Comment',
+                                                         RESET))
         print(SEP)
         for m in mems:
             tone = ('%.1f' % m.rtone) if m.tmode == 'Tone' else ''
-            print('  %3d  %-10s %-3s  %-6s  %-5s  %s%s%s' % (m.number, chirp_common.format_freq(m.freq)[:10],
-                  m.duplex or '', m.name[:6], tone, GRAY, txt(m.comment)[:32], RESET))
+            print('  %3d  %-10s %-6s  %-7s  %-5s  %s%s%s' % (m.number, chirp_common.format_freq(m.freq)[:10],
+                  fmt_offset(m), m.name[:7], tone, GRAY, txt(m.comment)[:28], RESET))
         print(SEP)
         if route.error:
             print('  %sCould not read this file: %s%s' % (RED, route.error, RESET))
