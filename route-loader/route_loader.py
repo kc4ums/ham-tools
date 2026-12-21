@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
 # Route Loader — pick a saved repeater route on a touchscreen and write it to a
-# Kenwood TM-271A over its serial programming cable, using CHIRP's TM-271 driver.
+# Kenwood TM-271A or Baofeng UV-82HP over its programming cable, using CHIRP's drivers.
 #
 # Reads two CSV formats from the routes folder:
 #   - CHIRP CSV          (header starts "Location,Name,Frequency,...")
 #   - RT Systems export  (header starts "Channel Number,Receive Frequency,...")
 # Channel numbers in the file become channel numbers in the radio.
 #
+# The TM-271A is written channel by channel. The UV-82HP is a clone-mode radio: the
+# whole radio is read, saved as a backup image, changed, then written back.
+#
 # Usage:
 #   route_loader.py                        touchscreen app (windowed)
 #   route_loader.py --fullscreen           touchscreen app (kiosk)
 #   route_loader.py --console              text menu for a terminal / SSH (default when there's no display)
 #   route_loader.py --list                 list routes found
-#   route_loader.py --check FILE           validate a route against the TM-271
+#   route_loader.py --check FILE           validate a route against the radio
 #   route_loader.py --upload FILE          write a route to the radio from the shell
+#   --radio tm271|uv82hp                   which radio (default: last one used, else $ROUTE_RADIO, else tm271)
 #   --port /dev/ttyUSB0                    serial port (default: auto-detect)
 #   --routes DIR                           routes folder (default: $ROUTES_DIR or ~/routes)
 #   --keep-others                          don't erase radio channels the route doesn't use
 #   --simulate                             fake radio, for trying the app without one
+#   --force-model                          UV-82HP: write even if the radio's firmware isn't a UV-82HP's
 #   --no-color                             plain console output
 
 import argparse
@@ -31,9 +36,10 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 
 try:
-    from chirp import chirp_common, directory, errors, import_logic
+    from chirp import chirp_common, directory, errors, import_logic, memmap
     from chirp.drivers import generic_csv
 except ImportError:
     # Run with the system python: switch to install.sh's venv, which has CHIRP
@@ -52,8 +58,11 @@ DEFAULT_ROUTES = os.environ.get('ROUTES_DIR', os.path.expanduser('~/routes'))
 # USB sticks: /media/usb-sda1 (install.sh auto-mount) or /media/<user>/<label> (desktop),
 # either the stick's top folder or a "routes" folder on it
 USB_GLOBS = ['/media/*', '/media/*/routes', '/media/*/*', '/media/*/*/routes']
-RADIO_VENDOR, RADIO_MODEL = 'Kenwood', 'TM-271'
+STATE_DIR = os.path.expanduser('~/.route_loader')
+BACKUP_DIR = os.path.join(STATE_DIR, 'backups')     # UV-82HP images read before each write
+RADIO_FILE = os.path.join(STATE_DIR, 'radio')       # last radio picked
 
+warnings.filterwarnings('ignore', category=DeprecationWarning, module=r'chirp\.')   # uv5r driver noise
 logging.basicConfig(level=logging.WARNING, format='%(levelname)s %(message)s')
 LOG = logging.getLogger('route_loader')
 
@@ -173,12 +182,36 @@ def load_rt_systems(path):
 
 # ── Radio ──────────────────────────────────────────────────────────────────────
 
-def radio_class():
+def radio_class(key):
+    info = RADIOS[key]
     directory.import_drivers()
     for cls in directory.DRV_TO_RADIO.values():
-        if cls.VENDOR == RADIO_VENDOR and cls.MODEL == RADIO_MODEL:
+        if cls.VENDOR == info['vendor'] and cls.MODEL == info['model']:
             return cls
-    raise RuntimeError('CHIRP has no %s %s driver' % (RADIO_VENDOR, RADIO_MODEL))
+    raise RuntimeError('CHIRP has no %s %s driver' % (info['vendor'], info['model']))
+
+
+def saved_radio():
+    try:
+        with open(RADIO_FILE) as fh:
+            key = fh.read().strip()
+        return key if key in RADIOS else None
+    except OSError:
+        return None
+
+
+def save_radio(key):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(RADIO_FILE, 'w') as fh:
+            fh.write(key + '\n')
+    except OSError as e:
+        LOG.warning('could not remember radio choice: %s', e)
+
+
+def next_radio(key):
+    keys = list(RADIOS)
+    return keys[(keys.index(key) + 1) % len(keys)]
 
 
 def find_port():
@@ -190,11 +223,14 @@ def find_port():
     return None
 
 
-def check_route(memories, cls=None):
-    """Convert every memory for the TM-271 without touching a radio.
+def check_route(memories, key):
+    """Convert every memory for the radio without touching it.
     Returns (ok_list, problems) where problems is [(number, message)]."""
-    cls = cls or radio_class()
-    radio = cls(None)                     # no pipe: features only
+    cls = radio_class(key)
+    if RADIOS[key]['clone']:              # clone drivers need an image even to convert channels
+        radio = cls(memmap.MemoryMapBytes(RADIOS[key]['fake']().image()))
+    else:
+        radio = cls(None)                 # no pipe: features only
     rf = radio.get_features()
     src_rf = generic_csv.CSVRadio(None).get_features()
     lo, hi = rf.memory_bounds
@@ -217,20 +253,29 @@ def same_memory(a, b):
     return all(getattr(a, k) == getattr(b, k) for k in keys)
 
 
-def upload(port, memories, erase_others=True, progress=None, cancel=None, simulate=False):
+def open_pipe(cls, key, port, simulate):
+    if simulate:
+        return RADIOS[key]['fake']()
+    pipe = serial.Serial(baudrate=cls.BAUD_RATE, rtscts=cls.HARDWARE_FLOW, timeout=0.25)
+    pipe.port = port
+    pipe.open()
+    return pipe
+
+
+def upload(port, memories, key, erase_others=True, progress=None, cancel=None, simulate=False,
+           force_model=False, ask_restart=None):
     """Write @memories to the radio. progress(done, total, text) is called as it goes.
+    ask_restart(message) -> bool asks the user to power-cycle a clone radio and continue.
     Returns a summary dict."""
     progress = progress or (lambda d, t, s: None)
     cancel = cancel or threading.Event()
-    cls = radio_class()
+    if RADIOS[key]['clone']:
+        return upload_clone(port, memories, key, erase_others, progress, cancel, simulate, force_model,
+                            ask_restart)
+    cls = radio_class(key)
 
     progress(0, 1, 'Connecting to radio…')
-    if simulate:
-        pipe = FakeTM271()
-    else:
-        pipe = serial.Serial(baudrate=cls.BAUD_RATE, rtscts=cls.HARDWARE_FLOW, timeout=0.25)
-        pipe.port = port
-        pipe.open()
+    pipe = open_pipe(cls, key, port, simulate)
     try:
         radio = cls(pipe)                 # identifies the radio, probes channel layout
         rf = radio.get_features()
@@ -328,6 +373,196 @@ class FakeTM271:
     def close(self):
         pass
 
+
+def upload_clone(port, memories, key, erase_others, progress, cancel, simulate, force_model,
+                 ask_restart=None):
+    """Clone-mode radios (UV-82HP): read the whole radio, save it as a backup image,
+    change the channels, write it back. Settings and calibration come from the radio's
+    own image, so only the channels change."""
+    cls = radio_class(key)
+    steps = 2000                          # 0–1000 reading, 1000–2000 writing
+
+    def status_fn(base, text):
+        return lambda s: progress(base + int(1000 * s.cur / max(s.max, 1)), steps, text)
+
+    progress(0, steps, 'Connecting to radio…')
+    pipe = open_pipe(cls, key, port, simulate)
+    try:
+        radio = cls(pipe)
+        radio.status_fn = status_fn(0, 'Reading radio…')
+        radio.sync_in()
+        image = radio.get_mmap().get_packed()
+
+        fw = bytes(image[cls._fw_ver_file_start:cls._fw_ver_file_stop])
+        if not force_model and not any(t in fw for t in cls._basetype):
+            raise RuntimeError('The radio answered, but its firmware (%s) is not a %s. Nothing was '
+                               'written. If you are sure it is one, use --force-model.'
+                               % (fw.decode('ascii', 'replace').strip(), RADIOS[key]['label']))
+
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        backup = os.path.join(BACKUP_DIR, '%s-%s.img' % (key, time.strftime('%Y%m%d-%H%M%S')))
+        with open(backup, 'wb') as fh:
+            fh.write(image)
+
+        rf = radio.get_features()
+        lo, hi = rf.memory_bounds
+        src_rf = generic_csv.CSVRadio(None).get_features()
+        wanted = {m.number: m for m in memories}
+        written, unchanged, erased, failed = 0, 0, 0, []
+        progress(1000, steps, 'Changing channels…')
+        for n in sorted(wanted):
+            m = wanted[n]
+            try:
+                if not lo <= n <= hi:
+                    raise errors.InvalidMemoryLocation('past last channel %d' % hi)
+                cur = radio.get_memory(n)
+                dst = import_logic.import_mem(radio, src_rf, m, {'number': n})
+                if same_memory(cur, dst):
+                    unchanged += 1
+                else:
+                    radio.set_memory(dst)
+                    written += 1
+            except Exception as e:
+                failed.append((n, '%s %s: %s' % (m.name, chirp_common.format_freq(m.freq), e)))
+        if erase_others:
+            for n in range(lo, hi + 1):
+                if n not in wanted and not radio.get_memory(n).empty:
+                    radio.erase_memory(n)
+                    erased += 1
+
+        result = dict(written=written, unchanged=unchanged, erased=erased, failed=failed,
+                      cancelled=False, channels=(lo, hi), backup=backup)
+        if cancel.is_set():               # last chance: nothing has been written yet
+            result.update(written=0, erased=0, cancelled=True)
+            progress(steps, steps, 'Cancelled — radio not changed')
+            return result
+        if not (written or erased):
+            progress(steps, steps, 'Radio already matches')
+            return result
+
+        # After a read the radio needs a few seconds to leave clone mode, and some
+        # won't take a write until they're turned off and on. The changed image is kept
+        # in memory, so after a restart it's written without reading again.
+        attempt, restarts = 0, 0
+        while True:
+            attempt += 1
+            time.sleep(WRITE_WAIT[min(attempt, len(WRITE_WAIT)) - 1])
+            if hasattr(pipe, 'reset_input_buffer'):
+                pipe.reset_input_buffer()     # drop leftovers from the last session
+            sent = []
+            write_fn = status_fn(1000, 'Writing radio — keep the cable in…')
+
+            def on_block(s, write_fn=write_fn, sent=sent):
+                sent.append(1)                # a block went to the radio
+                write_fn(s)
+            radio.status_fn = on_block
+            progress(1000, steps, 'Connecting to write…' if attempt == 1 else
+                     'Radio not ready, trying again (%d)…' % attempt)
+            try:
+                radio.sync_out()
+                break
+            except Exception as e:
+                if sent:
+                    raise RuntimeError('%s\nThe write stopped part way. Turn the radio off and on, then '
+                                       'send again. The radio as it was is saved in %s' % (e, backup))
+                LOG.info('write attempt %d: radio did not answer (%s)', attempt, e)
+                if attempt < len(WRITE_WAIT):
+                    continue
+                if ask_restart and restarts < 3 and not cancel.is_set() and ask_restart(
+                        'The radio was read but isn\'t answering for the write. Nothing has been '
+                        'written yet.\n\nTurn the radio off, then on again (leave the cable in), '
+                        'then continue.'):
+                    restarts += 1
+                    attempt = len(WRITE_WAIT) - 1     # one short wait, then try again
+                    continue
+                raise RuntimeError('%s\nThe radio was read but did not answer for the write, so nothing '
+                                   'was written. Turn the radio off and on, then send again.' % e)
+        progress(steps, steps, 'Done')
+        return result
+    finally:
+        pipe.close()
+
+
+WRITE_WAIT = [2, 3, 4, 6]                 # seconds before each write attempt after a read
+
+
+class FakeUV82HP:
+    """Speaks the UV-5R/UV-82 clone protocol (ident, S read, X write) over a
+    blank 8 KB memory so the clone path runs without a radio."""
+    IDENT = b'\xAA\x30\x76\x04\x00\x05\x20\xDD'
+
+    def __init__(self):
+        self.baudrate, self.timeout = 9600, 0.1
+        self.mem = bytearray(b'\xff' * 0x2000)
+        self.mem[0x1EF0:0x1EFE] = b'HN823V1 BFB297'      # firmware string: UV-82HP
+        self.mem[0x1FCF] = 0x00                         # no "dropped byte" quirk
+        self.inp, self.out, self.state = b'', b'', 'idle'
+
+    def image(self):
+        """The image CHIRP would download from this radio: ident + main + aux block."""
+        return self.IDENT + bytes(self.mem[0:0x1800]) + bytes(self.mem[0x1EC0:0x2000])
+
+    def accept_session(self):
+        """Tests override this to play a radio that ignores the next ident."""
+        return True
+
+    def write(self, data):
+        self.inp += data
+        while self.inp:
+            b = self.inp[0]
+            if self.state == 'idle' or b == 0x50 and self.state == 'clone':
+                if len(self.inp) < 7:                   # magic arrives a byte at a time
+                    return
+                self.inp = self.inp[7:]
+                if not self.accept_session():
+                    self.out, self.state = b'', 'idle'
+                    continue
+                self.out = b'\x06'                      # new session: drop stale replies
+                self.state = 'magic'
+            elif self.state == 'magic' and b == 0x02:
+                self.inp = self.inp[1:]
+                self.out += self.IDENT
+            elif b == 0x06:                             # host ack: radio acks back
+                self.inp = self.inp[1:]
+                self.out += b'\x06'
+                self.state = 'clone'
+            elif b == ord('S'):
+                if len(self.inp) < 4:
+                    return
+                addr, size = int.from_bytes(self.inp[1:3], 'big'), self.inp[3]
+                self.inp = self.inp[4:]
+                self.out += b'X' + addr.to_bytes(2, 'big') + bytes([size]) + bytes(self.mem[addr:addr + size])
+            elif b == ord('X'):
+                if len(self.inp) < 4 or len(self.inp) < 4 + self.inp[3]:
+                    return
+                addr, size = int.from_bytes(self.inp[1:3], 'big'), self.inp[3]
+                self.mem[addr:addr + size] = self.inp[4:4 + size]
+                self.inp = self.inp[4 + size:]
+                self.out += b'\x06'
+            else:
+                self.inp = self.inp[1:]
+
+    def read(self, n):
+        chunk, self.out = self.out[:n], self.out[n:]
+        return chunk
+
+    def reset_input_buffer(self):
+        self.out = b''
+
+    def close(self):
+        pass
+
+
+RADIOS = {
+    'tm271': dict(vendor='Kenwood', model='TM-271', label='Kenwood TM-271A', short='TM-271A',
+                  clone=False, fake=FakeTM271,
+                  hint='Check that the radio is on and the cable is plugged into the radio\'s data/mic jack.'),
+    'uv82hp': dict(vendor='Baofeng', model='UV-82HP', label='Baofeng UV-82HP', short='UV-82HP',
+                   clone=True, fake=FakeUV82HP,
+                   hint='Check that the radio is on with the volume up, on a quiet channel, and that the '
+                        'cable\'s two-pin plug is pushed all the way into the radio (it takes a firm push).'),
+}
+
 # ── Touchscreen app ────────────────────────────────────────────────────────────
 
 def run_gui(args):
@@ -354,14 +589,15 @@ def run_gui(args):
     mono = 'DejaVu Sans Mono' if 'DejaVu Sans Mono' in tkfont.families() else 'Consolas'
     F = lambda size, w='normal', f=fam: (f, int(size * S), w)
 
-    state = dict(routes=[], sel=None, erase=not args.keep_others, busy=False,
+    state = dict(routes=[], sel=None, erase=not args.keep_others, busy=False, radio=args.radio,
                  port=args.port, q=queue.Queue(), cancel=threading.Event())
 
     # header
     top = tk.Frame(root, bg=C['bg'])
     top.pack(fill='x', padx=int(14 * S), pady=(int(10 * S), int(6 * S)))
     tk.Label(top, text='Route Loader', font=F(20, 'bold'), fg=C['ink'], bg=C['bg']).pack(side='left')
-    tk.Label(top, text='  TM-271A', font=F(12), fg=C['muted'], bg=C['bg']).pack(side='left', pady=(int(6 * S), 0))
+    radio_lbl = tk.Label(top, text='  ' + RADIOS[args.radio]['short'], font=F(12), fg=C['muted'], bg=C['bg'])
+    radio_lbl.pack(side='left', pady=(int(6 * S), 0))
     status = tk.Label(top, text='', font=F(12, 'bold'), bg=C['bg'])
     status.pack(side='right')
 
@@ -448,6 +684,8 @@ def run_gui(args):
                  activeforeground=C['ink'])
     rescan_btn = tk.Button(bottom, text='⟳ Rescan routes', **small)
     rescan_btn.pack(side='left', ipadx=int(8 * S), ipady=int(4 * S))
+    radio_btn = tk.Button(bottom, text='', **small)
+    radio_btn.pack(side='left', ipadx=int(8 * S), ipady=int(4 * S))
     power_btn = tk.Button(bottom, text='⏻ Power off', **small)
     power_btn.pack(side='right', ipadx=int(8 * S), ipady=int(4 * S))
     note = tk.Label(bottom, text='', font=F(11), fg=C['muted'], bg=C['bg'])
@@ -498,6 +736,19 @@ def run_gui(args):
         state['erase'] = not state['erase']
         refresh_erase()
 
+    def refresh_radio():
+        radio_btn.config(text='📻 Radio: %s' % RADIOS[state['radio']]['short'])
+        radio_lbl.config(text='  ' + RADIOS[state['radio']]['label'])
+
+    def switch_radio():
+        if state['busy']:
+            return
+        state['radio'] = next_radio(state['radio'])
+        save_radio(state['radio'])
+        refresh_radio()
+        if state['sel']:
+            select(state['sel'])             # re-check the route against the new radio
+
     def select(route):
         state['sel'] = route
         for w in inner.winfo_children():
@@ -508,7 +759,7 @@ def run_gui(args):
                 c.config(bg=bg)
         mems = route.memories
         d_title.config(text=route.title, wraplength=right.winfo_width() - 2 * pad or 300)
-        ok, problems = check_route(mems) if mems else ([], [])
+        ok, problems = check_route(mems, state['radio']) if mems else ([], [])
         reps = sum(1 for m in mems if m.duplex in ('+', '-'))
         d_sub.config(text='%d channels · %d repeaters%s' % (len(mems), reps, ' · ' + route.band if route.band else ''))
         d_list.config(state='normal')
@@ -585,11 +836,18 @@ def run_gui(args):
         show_overlay('Sending %s' % r.title, 'Connecting to radio…', bar=0)
         overlay_buttons(('Cancel', C['bad'], lambda: state['cancel'].set()))
 
+        def ask_restart(msg):                # runs on the worker thread; the overlay answers
+            reply = dict(ok=False, done=threading.Event())
+            state['q'].put(('ask', msg, reply))
+            reply['done'].wait()
+            return reply['ok']
+
         def work():
             try:
-                res = upload(state['port'], r.memories, state['erase'],
+                res = upload(state['port'], r.memories, state['radio'], state['erase'],
                              progress=lambda d, t, s: state['q'].put(('p', d, t, s)),
-                             cancel=state['cancel'], simulate=args.simulate)
+                             cancel=state['cancel'], simulate=args.simulate, force_model=args.force_model,
+                             ask_restart=ask_restart)
                 state['q'].put(('done', res))
             except Exception as e:
                 state['q'].put(('err', e))
@@ -603,6 +861,17 @@ def run_gui(args):
                     _, d, t, s = msg
                     o_bar.config(maximum=max(t, 1), value=d)
                     o_text.config(text=s)
+                elif msg[0] == 'ask':
+                    _, text, reply = msg
+
+                    def answer(ok, reply=reply):
+                        reply['ok'] = ok
+                        show_overlay('Sending %s' % state['sel'].title, 'Trying the radio again…', bar=o_bar['value'])
+                        overlay_buttons(('Cancel', C['bad'], lambda: state['cancel'].set()))
+                        reply['done'].set()
+                    show_overlay('Turn the radio off and on', text)
+                    overlay_buttons(('Radio is on', C['go'], lambda: answer(True)),
+                                    ('Give up', C['line'], lambda: answer(False)))
                 elif msg[0] == 'done':
                     state['busy'] = False
                     res = msg[1]
@@ -613,6 +882,8 @@ def run_gui(args):
                         lines.append('Ch %d failed: %s' % (n, why))
                     if len(res['failed']) > 4:
                         lines.append('…and %d more failures' % (len(res['failed']) - 4))
+                    if res['cancelled'] and res.get('backup'):
+                        lines.append('Nothing was written to the radio')
                     title = ('Stopped part way' if res['cancelled'] else
                              'Radio programmed' if not res['failed'] else 'Finished with problems')
                     show_overlay(title, '\n'.join(lines), bar=None)
@@ -621,8 +892,7 @@ def run_gui(args):
                 elif msg[0] == 'err':
                     state['busy'] = False
                     show_overlay('Could not talk to the radio',
-                                 '%s\n\nCheck that the radio is on and the cable is plugged into the '
-                                 'radio\'s data/mic jack.' % msg[1])
+                                 '%s\n\n%s' % (msg[1], RADIOS[state['radio']]['hint']))
                     overlay_buttons(('OK', C['line'], hide_overlay))
         except queue.Empty:
             pass
@@ -641,9 +911,11 @@ def run_gui(args):
     erase_btn.config(command=toggle_erase)
     send_btn.config(command=start_upload)
     rescan_btn.config(command=build_list)
+    radio_btn.config(command=switch_radio)
     power_btn.config(command=ask_power)
     root.bind('<Escape>', lambda e: root.attributes('-fullscreen', False))
     refresh_erase()
+    refresh_radio()
     build_list()
     poll_port()
     pump()
@@ -693,13 +965,21 @@ def run_console(args):
             sys.stdout.write('\r  [%s%s] %3d/%-3d %-26s' % ('#' * fill, '.' * (30 - fill), d, t, txt(s)[:26]))
             sys.stdout.flush()
 
+        def ask_restart(msg):
+            print('\n\n  %s%s%s' % (YELLOW, msg.replace('\n', '\n  '), RESET))
+            return ask('\n  Press Enter when the radio is back on (n to give up): ') not in ('n', 'no', 'q')
+
         def work():
             try:
-                result['res'] = upload(port, route.memories, erase, progress, cancel, args.simulate)
+                result['res'] = upload(port, route.memories, radio, erase, progress, cancel, args.simulate,
+                                       args.force_model, ask_restart)
             except Exception as e:
                 result['err'] = e
 
-        print('\n  Sending — Ctrl+C to stop')
+        if RADIOS[radio]['clone']:
+            print('\n  Sending — Ctrl+C stops it while reading; once writing starts it finishes')
+        else:
+            print('\n  Sending — Ctrl+C to stop')
         th = threading.Thread(target=work, daemon=True)
         th.start()
         while th.is_alive():
@@ -713,7 +993,7 @@ def run_console(args):
         if 'err' in result:
             print('  %sCould not talk to the radio%s' % (BOLD + RED, RESET))
             print('  %s' % result['err'])
-            print('  Check that the radio is on and the cable is in the radio\'s data/mic jack.')
+            print('  %s' % RADIOS[radio]['hint'])
             return False
         res = result['res']
         title, clr = (('Stopped part way', YELLOW) if res['cancelled'] else
@@ -724,13 +1004,15 @@ def run_console(args):
             print('  %d old channels cleared' % res['erased'])
         for n, why in res['failed']:
             print('  %sCh %d failed: %s%s' % (RED, n, why, RESET))
+        if res.get('backup'):
+            print('  %sRadio before this send: %s%s' % (GRAY, res['backup'], RESET))
         return not res['cancelled']
 
     def show_route(route, erase):
         clear()
         port = args.port or find_port()
         mems = route.memories
-        ok, problems = check_route(mems) if mems else ([], [])
+        ok, problems = check_route(mems, radio) if mems else ([], [])
         reps = sum(1 for m in mems if m.duplex in ('+', '-'))
         print()
         print('  %s%s%s' % (BOLD, txt(route.title), RESET))
@@ -750,7 +1032,7 @@ def run_console(args):
             print('  %s%d rows in this file could not be read%s' % (RED, route.skipped, RESET))
         for n, msg in problems:
             print('  %s! %s%s' % (RED, msg, RESET))
-        print('  %s' % port_line(port))
+        print('  %s  |  %s' % (port_line(port), RADIOS[radio]['label']))
 
         if not ok:
             pause()
@@ -768,12 +1050,13 @@ def run_console(args):
         return sent
 
     erase = not args.keep_others
+    radio = args.radio
     routes = find_routes(args.routes)
     last = ''
     while True:
         clear()
         print()
-        print('  %sRoute Loader%s  Kenwood TM-271A' % (BOLD, RESET))
+        print('  %sRoute Loader%s  %s' % (BOLD, RESET, RADIOS[radio]['label']))
         print('  %s  |  Clear other channels: %s' % (port_line(args.port or find_port()),
                                                      'ON' if erase else 'OFF'))
         if last:
@@ -790,13 +1073,16 @@ def run_console(args):
                 print('  %3d  %-50s %4d  %s%s' % (i, txt(r.title)[:50], len(r.memories), r.band, flag))
         print(SEP)
         try:
-            choice = ask('  Route number, [c] clear on/off, [r] rescan, [q] quit: ')
+            choice = ask('  Route number, [m] radio, [c] clear on/off, [r] rescan, [q] quit: ')
         except KeyboardInterrupt:
             choice = 'q'
         if choice in ('q', 'quit', 'exit'):
             print()
             break
-        if choice == 'c':
+        if choice == 'm':
+            radio = next_radio(radio)
+            save_radio(radio)
+        elif choice == 'c':
             erase = not erase
         elif choice == 'r':
             routes = find_routes(args.routes)
@@ -811,8 +1097,10 @@ def run_console(args):
 # ── CLI ────────────────────────────────────────────────────────────────────────
 
 def main():
-    ap = argparse.ArgumentParser(description='Write saved repeater routes to a Kenwood TM-271A.')
+    ap = argparse.ArgumentParser(description='Write saved repeater routes to a Kenwood TM-271A or Baofeng UV-82HP.')
     ap.add_argument('--routes', default=DEFAULT_ROUTES)
+    ap.add_argument('--radio', choices=list(RADIOS))
+    ap.add_argument('--force-model', action='store_true')
     ap.add_argument('--port')
     ap.add_argument('--fullscreen', action='store_true')
     ap.add_argument('--list', action='store_true')
@@ -826,6 +1114,13 @@ def main():
     args = ap.parse_args()
     if args.debug:
         logging.getLogger().setLevel(logging.DEBUG)
+    else:
+        logging.getLogger('chirp').setLevel(logging.CRITICAL)   # its errors reach the user as messages
+    env_radio = os.environ.get('ROUTE_RADIO', '').lower().replace('-', '')
+    if args.radio:
+        save_radio(args.radio)
+    else:
+        args.radio = saved_radio() or (env_radio if env_radio in RADIOS else 'tm271')
 
     if args.list:
         for r in find_routes(args.routes):
@@ -836,8 +1131,8 @@ def main():
     if args.check or args.upload:
         path = args.check or args.upload
         mems = load_memories(path)
-        ok, problems = check_route(mems)
-        print('%s: %d channels, %d OK for the TM-271' % (path, len(mems), len(ok)))
+        ok, problems = check_route(mems, args.radio)
+        print('%s: %d channels, %d OK for the %s' % (path, len(mems), len(ok), RADIOS[args.radio]['label']))
         for n, msg in problems:
             print('  ch %d: %s' % (n, msg))
         if args.check:
@@ -845,12 +1140,26 @@ def main():
         port = args.port or find_port()
         if not port and not args.simulate:
             sys.exit('No serial port found; use --port')
-        res = upload(port, mems, not args.keep_others, simulate=args.simulate,
-                     progress=lambda d, t, s: print('\r  [%3d/%3d] %-50s' % (d, t, s[:50]), end='', flush=True))
+        try:
+            def ask_restart(msg):
+                print('\n\n  ' + msg.replace('\n', '\n  '))
+                try:
+                    return input('\n  Press Enter when the radio is back on (n to give up): ').strip().lower() \
+                        not in ('n', 'no', 'q')
+                except EOFError:
+                    return False
+            res = upload(port, mems, args.radio, not args.keep_others, simulate=args.simulate,
+                         force_model=args.force_model, ask_restart=ask_restart,
+                         progress=lambda d, t, s: print('\r  [%3d%%] %-50s' % (100 * d // max(t, 1), s[:50]),
+                                                        end='', flush=True))
+        except Exception as e:
+            sys.exit('\n  Could not talk to the radio: %s\n  %s' % (e, RADIOS[args.radio]['hint']))
         print('\n  %d written, %d unchanged, %d cleared, %d failed' %
               (res['written'], res['unchanged'], res['erased'], len(res['failed'])))
         for n, why in res['failed']:
             print('  ch %d: %s' % (n, why))
+        if res.get('backup'):
+            print('  Radio before this send: %s' % res['backup'])
         sys.exit(1 if res['failed'] else 0)
 
     # No X display (SSH, text console): fall back to the console menu
