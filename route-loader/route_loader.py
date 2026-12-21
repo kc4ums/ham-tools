@@ -675,10 +675,30 @@ def run_gui(args):
     d_sub = tk.Label(right, text='', font=F(12), fg=C['muted'], bg=C['card'], justify='left', anchor='w')
     d_sub.pack(fill='x', padx=pad)
     d_list = tk.Text(right, font=F(11, f=mono), fg=C['ink'], bg=C['card'], bd=0, highlightthickness=0,
-                     height=6, wrap='none', cursor='none' if args.fullscreen else 'arrow')
+                     height=6, wrap='word', cursor='none' if args.fullscreen else 'arrow')
     d_list.pack(fill='both', expand=True, padx=pad, pady=(int(8 * S), int(8 * S)))
     d_list.tag_configure('dim', foreground=C['muted'])
     d_list.tag_configure('bad', foreground=C['bad'])
+    # CSV comment: second line under each channel, lined up with the frequency, wraps if long
+    indent = tkfont.Font(font=F(11, f=mono)).measure('000 ')
+    d_list.tag_configure('cmt', foreground=C['muted'], font=F(10), lmargin1=indent, lmargin2=indent,
+                         spacing3=int(4 * S))
+    d_list.tag_configure('offair', foreground=C['warn'], font=F(10), lmargin1=indent, lmargin2=indent,
+                         spacing3=int(4 * S))
+    # drag with a finger to scroll the channel list (instead of selecting text)
+    d_drag = dict(y=0)
+
+    def d_press(e):
+        d_drag['y'] = e.y
+        return 'break'
+
+    def d_motion(e):
+        dy, d_drag['y'] = d_drag['y'] - e.y, e.y
+        if dy:
+            d_list.yview_scroll(dy, 'pixels')      # follows the finger 1:1
+        return 'break'
+    d_list.bind('<ButtonPress-1>', d_press)
+    d_list.bind('<B1-Motion>', d_motion)
 
     erase_btn = tk.Button(right, font=F(12), relief='flat', bd=0, activebackground=C['sel'],
                           fg=C['ink'], bg=C['line'], activeforeground=C['ink'])
@@ -786,6 +806,8 @@ def run_gui(args):
             d_list.insert('end', '%3d ' % m.number, 'dim')
             d_list.insert('end', '%-7s %-6s %-7s ' % (chirp_common.format_freq(m.freq)[:7], off, m.name[:7]))
             d_list.insert('end', '%s\n' % tone, 'dim')
+            if m.comment.strip():
+                d_list.insert('end', m.comment.strip() + '\n', 'offair' if 'OFF-AIR' in m.comment else 'cmt')
         for n, msg in problems:
             d_list.insert('end', '! %s\n' % msg, 'bad')
         d_list.config(state='disabled')
